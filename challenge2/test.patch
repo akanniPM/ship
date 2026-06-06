@@ -1,0 +1,607 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..eb2e2eb
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,19 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++MODE="${1:-all}"
++
++run_base() {
++  pnpm exec vitest run --exclude 'test/outlier.test.ts'
++}
++
++run_new() {
++  pnpm exec vitest run test/outlier.test.ts
++}
++
++case "$MODE" in
++  base) run_base ;;
++  new)  run_new  ;;
++  all)  run_base && run_new ;;
++  *)    echo "Usage: $0 {base|new|all}" >&2; exit 1 ;;
++esac
+diff --git a/test/outlier.test.ts b/test/outlier.test.ts
+new file mode 100644
+index 0000000..9bd463f
+--- /dev/null
++++ b/test/outlier.test.ts
+@@ -0,0 +1,576 @@
++import { expect, test } from 'vitest'
++
++import {
++  Bench,
++  computeCleanedStatistics,
++  defaultConvertRobustResultForConsoleTable,
++  detectOutliers,
++  detectOutliersIQR,
++  detectOutliersModifiedZScore,
++  filterSamplesByIndices,
++  trimmedMean,
++  winsorize,
++} from '../src'
++
++import type {
++  CleanedStatisticsResult,
++  OutlierResult,
++  RobustTableConverter,
++  SortedSamples,
++  TaskRobustResult,
++} from '../src'
++
++function makeSorted (arr: number[]): SortedSamples {
++  const copy = [...arr].sort((a, b) => a - b)
++  return copy as unknown as SortedSamples
++}
++
++test('detectOutliersIQR detects obvious outliers', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 100])
++  const result = detectOutliersIQR(samples)
++  expect(result.method).toBe('iqr')
++  expect(result.total).toBe(10)
++  expect(result.count).toBeGreaterThan(0)
++  expect(result.values).toContain(100)
++  expect(result.indices.length).toBe(result.count)
++  expect(result.values.length).toBe(result.count)
++})
++
++test('detectOutliersIQR reports no outliers for uniform data', () => {
++  const samples = makeSorted([10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
++  const result = detectOutliersIQR(samples)
++  expect(result.count).toBe(0)
++  expect(result.indices).toEqual([])
++  expect(result.values).toEqual([])
++})
++
++test('detectOutliersIQR returns no outliers for 2 or fewer samples', () => {
++  const single = makeSorted([42])
++  expect(detectOutliersIQR(single).count).toBe(0)
++  const pair = makeSorted([1, 100])
++  expect(detectOutliersIQR(pair).count).toBe(0)
++})
++
++test('detectOutliersIQR respects custom multiplier', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 20])
++  const loose = detectOutliersIQR(samples, 100)
++  expect(loose.count).toBe(0)
++  const tight = detectOutliersIQR(samples, 0.1)
++  expect(tight.count).toBeGreaterThan(0)
++})
++
++test('detectOutliersIQR handles all identical values', () => {
++  const samples = makeSorted([5, 5, 5, 5, 5, 5, 5, 5, 5, 5])
++  const result = detectOutliersIQR(samples)
++  expect(result.count).toBe(0)
++})
++
++test('detectOutliersIQR handles negative values', () => {
++  const samples = makeSorted([-100, -5, -4, -3, -2, -1, 0, 1, 2, 3])
++  const result = detectOutliersIQR(samples)
++  expect(result.count).toBeGreaterThan(0)
++  expect(result.values).toContain(-100)
++})
++
++test('detectOutliersIQR detects both low and high outliers', () => {
++  const samples = makeSorted([-100, 10, 11, 12, 13, 14, 15, 16, 17, 200])
++  const result = detectOutliersIQR(samples)
++  expect(result.count).toBe(2)
++  expect(result.values).toContain(-100)
++  expect(result.values).toContain(200)
++})
++
++test('detectOutliersModifiedZScore detects obvious outliers', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 100])
++  const result = detectOutliersModifiedZScore(samples)
++  expect(result.method).toBe('modified-zscore')
++  expect(result.total).toBe(10)
++  expect(result.count).toBeGreaterThan(0)
++  expect(result.values).toContain(100)
++})
++
++test('detectOutliersModifiedZScore reports no outliers for uniform data', () => {
++  const samples = makeSorted([10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
++  const result = detectOutliersModifiedZScore(samples)
++  expect(result.count).toBe(0)
++})
++
++test('detectOutliersModifiedZScore respects custom threshold', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 50])
++  const loose = detectOutliersModifiedZScore(samples, 100)
++  expect(loose.count).toBe(0)
++  const tight = detectOutliersModifiedZScore(samples, 0.1)
++  expect(tight.count).toBeGreaterThan(0)
++})
++
++test('detectOutliersModifiedZScore returns no outliers for 2 or fewer samples', () => {
++  expect(detectOutliersModifiedZScore(makeSorted([5])).count).toBe(0)
++  expect(detectOutliersModifiedZScore(makeSorted([1, 100])).count).toBe(0)
++})
++
++test('detectOutliersModifiedZScore handles zero MAD with fallback to mean abs deviation', () => {
++  const samples = makeSorted([5, 5, 5, 5, 5, 5, 5, 5, 5, 100])
++  const result = detectOutliersModifiedZScore(samples)
++  expect(result.count).toBeGreaterThan(0)
++  expect(result.values).toContain(100)
++})
++
++test('detectOutliersModifiedZScore handles all identical values (zero MAD and zero mean abs dev)', () => {
++  const samples = makeSorted([7, 7, 7, 7, 7, 7, 7, 7])
++  const result = detectOutliersModifiedZScore(samples)
++  expect(result.count).toBe(0)
++})
++
++test('detectOutliers defaults to IQR method', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 100])
++  const result = detectOutliers(samples)
++  expect(result.method).toBe('iqr')
++})
++
++test('detectOutliers uses modified-zscore when specified', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 100])
++  const result = detectOutliers(samples, { method: 'modified-zscore' })
++  expect(result.method).toBe('modified-zscore')
++})
++
++test('detectOutliers passes iqrMultiplier to IQR method', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 20])
++  const loose = detectOutliers(samples, { iqrMultiplier: 100 })
++  expect(loose.count).toBe(0)
++})
++
++test('detectOutliers passes zScoreThreshold to modified-zscore method', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 100])
++  const loose = detectOutliers(samples, { method: 'modified-zscore', zScoreThreshold: 1000 })
++  expect(loose.count).toBe(0)
++})
++
++test('filterSamplesByIndices removes specified indices', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5])
++  const filtered = filterSamplesByIndices(samples, [0, 4])
++  expect(filtered.length).toBe(3)
++  expect([...filtered]).toEqual([2, 3, 4])
++})
++
++test('filterSamplesByIndices returns copy when no indices given', () => {
++  const samples = makeSorted([1, 2, 3])
++  const filtered = filterSamplesByIndices(samples, [])
++  expect(filtered.length).toBe(3)
++  expect([...filtered]).toEqual([1, 2, 3])
++  expect(filtered).not.toBe(samples)
++})
++
++test('filterSamplesByIndices removes all indices', () => {
++  const samples = makeSorted([1, 2, 3])
++  const filtered = filterSamplesByIndices(samples, [0, 1, 2])
++  expect(filtered.length).toBe(0)
++})
++
++test('filterSamplesByIndices preserves sort order', () => {
++  const samples = makeSorted([10, 20, 5, 15, 25])
++  const filtered = filterSamplesByIndices(samples, [2])
++  const arr = [...filtered]
++  for (let i = 1; i < arr.length; i++) {
++    expect(arr[i]).toBeGreaterThanOrEqual(arr[i - 1]!)
++  }
++})
++
++test('trimmedMean with proportion 0 returns the regular mean', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5])
++  const expected = (1 + 2 + 3 + 4 + 5) / 5
++  expect(trimmedMean(samples, 0)).toBeCloseTo(expected)
++})
++
++test('trimmedMean with proportion 0.5 returns the median for even-length', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6])
++  expect(trimmedMean(samples, 0.5)).toBeCloseTo(3.5)
++})
++
++test('trimmedMean with proportion 0.5 returns the median for odd-length', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5])
++  expect(trimmedMean(samples, 0.5)).toBeCloseTo(3)
++})
++
++test('trimmedMean trims symmetrically', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
++  const expected = (2 + 3 + 4 + 5 + 6 + 7 + 8 + 9) / 8
++  expect(trimmedMean(samples, 0.1)).toBeCloseTo(expected)
++})
++
++test('trimmedMean handles single element', () => {
++  const samples = makeSorted([42])
++  expect(trimmedMean(samples, 0.2)).toBe(42)
++})
++
++test('trimmedMean handles empty array', () => {
++  const samples = makeSorted([])
++  expect(trimmedMean(samples, 0.1)).toBe(0)
++})
++
++test('winsorize replaces extremes with boundary values', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
++  const result = winsorize(samples, 0.1)
++  expect(result.length).toBe(10)
++  expect(result[0]).toBe(2)
++  expect(result[9]).toBe(9)
++})
++
++test('winsorize with proportion 0 returns a copy', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5])
++  const result = winsorize(samples, 0)
++  expect([...result]).toEqual([1, 2, 3, 4, 5])
++  expect(result).not.toBe(samples)
++})
++
++test('winsorize preserves array length', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
++  const result = winsorize(samples, 0.2)
++  expect(result.length).toBe(samples.length)
++})
++
++test('winsorize preserves sort order', () => {
++  const samples = makeSorted([1, 5, 10, 15, 20, 25, 30, 35, 40, 100])
++  const result = winsorize(samples, 0.2)
++  const arr = [...result]
++  for (let i = 1; i < arr.length; i++) {
++    expect(arr[i]).toBeGreaterThanOrEqual(arr[i - 1]!)
++  }
++})
++
++test('winsorize handles single element', () => {
++  const samples = makeSorted([42])
++  const result = winsorize(samples, 0.3)
++  expect(result.length).toBe(1)
++  expect(result[0]).toBe(42)
++})
++
++test('computeCleanedStatistics returns cleaned stats with IQR', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 100])
++  const result = computeCleanedStatistics(samples)
++  expect(result.original).toBeDefined()
++  expect(result.cleaned).toBeDefined()
++  expect(result.outlierResult).toBeDefined()
++  expect(result.outliersRemoved).toBe(result.outlierResult.count)
++  expect(result.outlierResult.method).toBe('iqr')
++  if (result.outliersRemoved > 0) {
++    expect(result.cleaned.mean).toBeLessThan(result.original.mean)
++  }
++})
++
++test('computeCleanedStatistics with modified-zscore method', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 100])
++  const result = computeCleanedStatistics(samples, { method: 'modified-zscore' })
++  expect(result.outlierResult.method).toBe('modified-zscore')
++  expect(result.outliersRemoved).toBeGreaterThan(0)
++})
++
++test('computeCleanedStatistics with no outliers returns same stats', () => {
++  const samples = makeSorted([10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
++  const result = computeCleanedStatistics(samples)
++  expect(result.outliersRemoved).toBe(0)
++  expect(result.cleaned.mean).toBeCloseTo(result.original.mean)
++})
++
++test('computeCleanedStatistics cleaned samples retain data', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 100])
++  const result = computeCleanedStatistics(samples)
++  expect(result.original.samples).toBeDefined()
++  expect(result.cleaned.samples).toBeDefined()
++})
++
++test('defaultConvertRobustResultForConsoleTable returns expected columns', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
++  const cleaned = computeCleanedStatistics(samples)
++  const robustResult: TaskRobustResult = {
++    cleaned: cleaned.original,
++    method: 'iqr',
++    original: cleaned.original,
++    outliersRemoved: 0,
++    taskName: 'test-task',
++  }
++  const row = defaultConvertRobustResultForConsoleTable(robustResult)
++  expect(row['Task Name']).toBe('test-task')
++  expect(row['Original Mean (ms)']).toBeDefined()
++  expect(row['Cleaned Mean (ms)']).toBeDefined()
++  expect(row['Outliers Removed']).toBe(0)
++  expect(row['Original SD']).toBeDefined()
++  expect(row['Cleaned SD']).toBeDefined()
++  expect(row['Method']).toBe('iqr')
++})
++
++test('defaultConvertRobustResultForConsoleTable shows correct method', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5])
++  const cleaned = computeCleanedStatistics(samples)
++  const robustResult: TaskRobustResult = {
++    cleaned: cleaned.original,
++    method: 'modified-zscore',
++    original: cleaned.original,
++    outliersRemoved: 2,
++    taskName: 'my-task',
++  }
++  const row = defaultConvertRobustResultForConsoleTable(robustResult)
++  expect(row['Method']).toBe('modified-zscore')
++  expect(row['Outliers Removed']).toBe(2)
++})
++
++test('all outlier utilities are exported from the package entry point', async () => {
++  const entryPoint = await import('../src')
++  expect(typeof entryPoint.detectOutliersIQR).toBe('function')
++  expect(typeof entryPoint.detectOutliersModifiedZScore).toBe('function')
++  expect(typeof entryPoint.detectOutliers).toBe('function')
++  expect(typeof entryPoint.filterSamplesByIndices).toBe('function')
++  expect(typeof entryPoint.trimmedMean).toBe('function')
++  expect(typeof entryPoint.winsorize).toBe('function')
++  expect(typeof entryPoint.computeCleanedStatistics).toBe('function')
++  expect(typeof entryPoint.defaultConvertRobustResultForConsoleTable).toBe('function')
++})
++
++test('Task.detectOutliers returns OutlierResult for completed task with retained samples', () => {
++  const bench = new Bench({ iterations: 32, retainSamples: true, time: 100 })
++  bench.add('fast', () => {
++    let sum = 0
++    for (let i = 0; i < 100; i++) sum += i
++    return sum
++  })
++  bench.runSync()
++  const task = bench.getTask('fast')!
++  const result = task.detectOutliers()
++  expect(result).not.toBeNull()
++  expect(result!.method).toBe('iqr')
++  expect(result!.total).toBeGreaterThan(0)
++  expect(result!.indices).toBeDefined()
++  expect(result!.values).toBeDefined()
++})
++
++test('Task.detectOutliers returns null for task without retained samples', () => {
++  const bench = new Bench({ iterations: 32, retainSamples: false, time: 100 })
++  bench.add('fast', () => {
++    let sum = 0
++    for (let i = 0; i < 100; i++) sum += i
++    return sum
++  })
++  bench.runSync()
++  const task = bench.getTask('fast')!
++  const result = task.detectOutliers()
++  expect(result).toBeNull()
++})
++
++test('Task.detectOutliers returns null for not-started task', () => {
++  const bench = new Bench({ iterations: 32, time: 100 })
++  bench.add('unstarted', () => {})
++  const task = bench.getTask('unstarted')!
++  expect(task.detectOutliers()).toBeNull()
++})
++
++test('Task.detectOutliers accepts options', () => {
++  const bench = new Bench({ iterations: 32, retainSamples: true, time: 100 })
++  bench.add('fast', () => {
++    let sum = 0
++    for (let i = 0; i < 100; i++) sum += i
++    return sum
++  })
++  bench.runSync()
++  const task = bench.getTask('fast')!
++  const result = task.detectOutliers({ method: 'modified-zscore' })
++  expect(result).not.toBeNull()
++  expect(result!.method).toBe('modified-zscore')
++})
++
++test('Task.cleanedStatistics returns CleanedStatisticsResult for completed task', () => {
++  const bench = new Bench({ iterations: 32, retainSamples: true, time: 100 })
++  bench.add('fast', () => {
++    let sum = 0
++    for (let i = 0; i < 100; i++) sum += i
++    return sum
++  })
++  bench.runSync()
++  const task = bench.getTask('fast')!
++  const result = task.cleanedStatistics()
++  expect(result).not.toBeNull()
++  expect(result!.original).toBeDefined()
++  expect(result!.cleaned).toBeDefined()
++  expect(result!.outliersRemoved).toBeDefined()
++  expect(result!.outlierResult).toBeDefined()
++})
++
++test('Task.cleanedStatistics returns null for not-started task', () => {
++  const bench = new Bench({ iterations: 32, time: 100 })
++  bench.add('unstarted', () => {})
++  const task = bench.getTask('unstarted')!
++  expect(task.cleanedStatistics()).toBeNull()
++})
++
++test('Task.cleanedStatistics returns null without retained samples', () => {
++  const bench = new Bench({ iterations: 32, retainSamples: false, time: 100 })
++  bench.add('fast', () => {
++    let sum = 0
++    for (let i = 0; i < 100; i++) sum += i
++    return sum
++  })
++  bench.runSync()
++  const task = bench.getTask('fast')!
++  expect(task.cleanedStatistics()).toBeNull()
++})
++
++test('Bench.detectOutliers returns Map of results for tasks with samples', () => {
++  const bench = new Bench({ iterations: 32, retainSamples: true, time: 100 })
++  bench.add('task-a', () => {
++    let sum = 0
++    for (let i = 0; i < 100; i++) sum += i
++    return sum
++  })
++  bench.add('task-b', () => {
++    let sum = 0
++    for (let i = 0; i < 200; i++) sum += i
++    return sum
++  })
++  bench.runSync()
++  const results = bench.detectOutliers()
++  expect(results).toBeInstanceOf(Map)
++  expect(results.size).toBe(2)
++  expect(results.has('task-a')).toBe(true)
++  expect(results.has('task-b')).toBe(true)
++  for (const [, result] of results) {
++    expect(result.method).toBe('iqr')
++    expect(result.total).toBeGreaterThan(0)
++  }
++})
++
++test('Bench.detectOutliers skips tasks without retained samples', () => {
++  const bench = new Bench({ iterations: 32, retainSamples: false, time: 100 })
++  bench.add('task-a', () => {
++    let sum = 0
++    for (let i = 0; i < 100; i++) sum += i
++    return sum
++  })
++  bench.runSync()
++  const results = bench.detectOutliers()
++  expect(results.size).toBe(0)
++})
++
++test('Bench.detectOutliers accepts options', () => {
++  const bench = new Bench({ iterations: 32, retainSamples: true, time: 100 })
++  bench.add('task-a', () => {
++    let sum = 0
++    for (let i = 0; i < 100; i++) sum += i
++    return sum
++  })
++  bench.runSync()
++  const results = bench.detectOutliers({ method: 'modified-zscore' })
++  for (const [, result] of results) {
++    expect(result.method).toBe('modified-zscore')
++  }
++})
++
++test('Bench.robustTable returns array of records with default converter', () => {
++  const bench = new Bench({ iterations: 32, retainSamples: true, time: 100 })
++  bench.add('task-a', () => {
++    let sum = 0
++    for (let i = 0; i < 100; i++) sum += i
++    return sum
++  })
++  bench.runSync()
++  const table = bench.robustTable()
++  expect(Array.isArray(table)).toBe(true)
++  expect(table.length).toBe(1)
++  expect(table[0]!['Task Name']).toBe('task-a')
++  expect(table[0]!['Original Mean (ms)']).toBeDefined()
++  expect(table[0]!['Cleaned Mean (ms)']).toBeDefined()
++  expect(table[0]!['Outliers Removed']).toBeDefined()
++  expect(table[0]!['Method']).toBe('iqr')
++})
++
++test('Bench.robustTable accepts custom converter', () => {
++  const bench = new Bench({ iterations: 32, retainSamples: true, time: 100 })
++  bench.add('task-a', () => {
++    let sum = 0
++    for (let i = 0; i < 100; i++) sum += i
++    return sum
++  })
++  bench.runSync()
++  const customConverter: RobustTableConverter = (result) => ({
++    name: result.taskName,
++    outliers: result.outliersRemoved,
++  })
++  const table = bench.robustTable(undefined, customConverter)
++  expect(table.length).toBe(1)
++  expect(table[0]!['name']).toBe('task-a')
++  expect(table[0]!['outliers']).toBeDefined()
++})
++
++test('Bench.robustTable returns empty array when no tasks have retained samples', () => {
++  const bench = new Bench({ iterations: 32, retainSamples: false, time: 100 })
++  bench.add('task-a', () => {
++    let sum = 0
++    for (let i = 0; i < 100; i++) sum += i
++    return sum
++  })
++  bench.runSync()
++  const table = bench.robustTable()
++  expect(table.length).toBe(0)
++})
++
++test('OutlierResult has correct structure', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 100])
++  const result: OutlierResult = detectOutliersIQR(samples)
++  expect(typeof result.count).toBe('number')
++  expect(Array.isArray(result.indices)).toBe(true)
++  expect(Array.isArray(result.values)).toBe(true)
++  expect(typeof result.total).toBe('number')
++  expect(['iqr', 'modified-zscore']).toContain(result.method)
++})
++
++test('CleanedStatisticsResult has correct structure', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 100])
++  const result: CleanedStatisticsResult = computeCleanedStatistics(samples)
++  expect(result.original.mean).toBeDefined()
++  expect(result.original.sd).toBeDefined()
++  expect(result.cleaned.mean).toBeDefined()
++  expect(result.cleaned.sd).toBeDefined()
++  expect(typeof result.outliersRemoved).toBe('number')
++  expect(result.outlierResult.method).toBeDefined()
++})
++
++test('detectOutliersIQR with large dataset', () => {
++  const data: number[] = []
++  for (let i = 0; i < 1000; i++) data.push(i)
++  data.push(10000)
++  const samples = makeSorted(data)
++  const result = detectOutliersIQR(samples)
++  expect(result.count).toBeGreaterThan(0)
++  expect(result.values).toContain(10000)
++  expect(result.total).toBe(1001)
++})
++
++test('winsorize with high proportion', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
++  const result = winsorize(samples, 0.4)
++  expect(result.length).toBe(10)
++  expect(result[0]).toBe(5)
++  expect(result[1]).toBe(5)
++  expect(result[2]).toBe(5)
++  expect(result[3]).toBe(5)
++  expect(result[9]).toBe(6)
++  expect(result[8]).toBe(6)
++  expect(result[7]).toBe(6)
++  expect(result[6]).toBe(6)
++})
++
++test('computeCleanedStatistics cleaned SD is less than or equal to original when outliers present', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 100])
++  const result = computeCleanedStatistics(samples)
++  if (result.outliersRemoved > 0) {
++    expect(result.cleaned.sd).toBeLessThanOrEqual(result.original.sd)
++  }
++})
++
++test('computeCleanedStatistics cleaned samples are sorted', () => {
++  const samples = makeSorted([1, 2, 3, 4, 5, 6, 7, 8, 9, 100])
++  const result = computeCleanedStatistics(samples)
++  if (result.cleaned.samples) {
++    const arr = [...result.cleaned.samples]
++    for (let i = 1; i < arr.length; i++) {
++      expect(arr[i]).toBeGreaterThanOrEqual(arr[i - 1]!)
++    }
++  }
++})

@@ -1,0 +1,524 @@
+diff --git a/src/bench.ts b/src/bench.ts
+index 2d36165..db3a514 100644
+--- a/src/bench.ts
++++ b/src/bench.ts
+@@ -8,8 +8,12 @@ import type {
+   Fn,
+   FnOptions,
+   JSRuntime,
++  OutlierOptions,
++  OutlierResult,
+   RemoveEventListenerOptionsArgument,
++  RobustTableConverter,
+   TaskResult,
++  TaskRobustResult,
+   TimestampProvider,
+ } from './types'
+ 
+@@ -24,6 +28,7 @@ import { BenchEvent } from './event'
+ import { Task } from './task'
+ import {
+   assert,
++  defaultConvertRobustResultForConsoleTable,
+   defaultConvertTaskResultForConsoleTable,
+   getTimestampProvider,
+   runtime,
+@@ -309,6 +314,38 @@ export class Bench extends EventTarget implements BenchLike {
+     return values
+   }
+ 
++  detectOutliers (options?: OutlierOptions): Map<string, OutlierResult> {
++    const results = new Map<string, OutlierResult>()
++    for (const task of this.#tasks.values()) {
++      const result = task.detectOutliers(options)
++      if (result !== null) {
++        results.set(task.name, result)
++      }
++    }
++    return results
++  }
++
++  robustTable (
++    options?: OutlierOptions,
++    convert: RobustTableConverter = defaultConvertRobustResultForConsoleTable
++  ): Record<string, number | string>[] {
++    const records: Record<string, number | string>[] = []
++    for (const task of this.#tasks.values()) {
++      const cleaned = task.cleanedStatistics(options)
++      if (cleaned !== null) {
++        const robustResult: TaskRobustResult = {
++          cleaned: cleaned.cleaned,
++          method: cleaned.outlierResult.method,
++          original: cleaned.original,
++          outliersRemoved: cleaned.outliersRemoved,
++          taskName: task.name,
++        }
++        records.push(convert(robustResult))
++      }
++    }
++    return records
++  }
++
+   /**
+    * Returns the tasks results as a table.
+    * @param convert - an optional callback to convert the task result to a table record
+diff --git a/src/index.ts b/src/index.ts
+index d66d760..fe85567 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -6,6 +6,7 @@ export type {
+   BenchEventsWithTask,
+   BenchLike,
+   BenchOptions,
++  CleanedStatisticsResult,
+   Concurrency,
+   ConsoleTableConverter,
+   EventListener,
+@@ -17,7 +18,11 @@ export type {
+   Hook,
+   JSRuntime,
+   NowFn,
++  OutlierMethod,
++  OutlierOptions,
++  OutlierResult,
+   ResolvedBenchOptions,
++  RobustTableConverter,
+   Samples,
+   SortedSamples,
+   Statistics,
+@@ -32,9 +37,20 @@ export type {
+   TaskResultStarted,
+   TaskResultTimestampProviderInfo,
+   TaskResultWithStatistics,
++  TaskRobustResult,
+   TimestampFn,
+   TimestampFns,
+   TimestampProvider,
+   TimestampValue,
+ } from './types'
+ export { formatNumber, hrtimeNow, performanceNow as now, nToMs } from './utils'
++export {
++  computeCleanedStatistics,
++  defaultConvertRobustResultForConsoleTable,
++  detectOutliers,
++  detectOutliersIQR,
++  detectOutliersModifiedZScore,
++  filterSamplesByIndices,
++  trimmedMean,
++  winsorize,
++} from './utils'
+diff --git a/src/task.ts b/src/task.ts
+index 6fefbd8..16fded1 100644
+--- a/src/task.ts
++++ b/src/task.ts
+@@ -1,10 +1,13 @@
+ import type {
+   AddEventListenerOptionsArgument,
+   BenchLike,
++  CleanedStatisticsResult,
+   EventListener,
+   EventListenerObject,
+   Fn,
+   FnOptions,
++  OutlierOptions,
++  OutlierResult,
+   RemoveEventListenerOptionsArgument,
+   Samples,
+   TaskEvents,
+@@ -19,7 +22,9 @@ import type {
+ import { BenchEvent } from './event'
+ import {
+   assert,
++  computeCleanedStatistics,
+   computeStatistics,
++  detectOutliers as detectOutliersFn,
+   isFnAsyncResource,
+   isPromiseLike,
+   isValidSamples,
+@@ -211,6 +216,30 @@ export class Task extends EventTarget {
+     }
+   }
+ 
++  detectOutliers (options?: OutlierOptions): OutlierResult | null {
++    const state = this.#result.state
++    if (state !== 'completed' && state !== 'aborted-with-statistics') {
++      return null
++    }
++    const samples = this.#result.latency.samples
++    if (!samples) {
++      return null
++    }
++    return detectOutliersFn(samples, options)
++  }
++
++  cleanedStatistics (options?: OutlierOptions): CleanedStatisticsResult | null {
++    const state = this.#result.state
++    if (state !== 'completed' && state !== 'aborted-with-statistics') {
++      return null
++    }
++    const samples = this.#result.latency.samples
++    if (!samples) {
++      return null
++    }
++    return computeCleanedStatistics(samples, options)
++  }
++
+   /**
+    * Resets the task to make the `Task.runs` a zero-value and remove the `Task.result` object property.
+    * @param emit - whether to emit the `reset` event or not
+diff --git a/src/types.ts b/src/types.ts
+index 3ca5310..bcc0bb1 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -721,3 +721,123 @@ export interface TimestampProvider {
+  * function.
+  */
+ export type TimestampValue = bigint | number
++
++/**
++ * The outlier detection method to use.
++ */
++export type OutlierMethod = 'iqr' | 'modified-zscore'
++
++/**
++ * Options for outlier detection.
++ */
++export interface OutlierOptions {
++  /**
++   * The IQR multiplier for the IQR method.
++   * @default 1.5
++   */
++  iqrMultiplier?: number
++
++  /**
++   * The outlier detection method to use.
++   * @default 'iqr'
++   */
++  method?: OutlierMethod
++
++  /**
++   * The threshold for the Modified Z-Score method.
++   * @default 3.5
++   */
++  zScoreThreshold?: number
++}
++
++/**
++ * The result of outlier detection on a set of samples.
++ */
++export interface OutlierResult {
++  /**
++   * the number of outliers detected
++   */
++  count: number
++
++  /**
++   * the indices of the outliers in the original samples array
++   */
++  indices: number[]
++
++  /**
++   * the detection method used
++   */
++  method: OutlierMethod
++
++  /**
++   * the total number of samples
++   */
++  total: number
++
++  /**
++   * the outlier values
++   */
++  values: number[]
++}
++
++/**
++ * The result of computing cleaned statistics after outlier removal.
++ */
++export interface CleanedStatisticsResult {
++  /**
++   * the statistics computed on the cleaned samples
++   */
++  cleaned: Statistics
++
++  /**
++   * the outlier detection result
++   */
++  outlierResult: OutlierResult
++
++  /**
++   * the number of outliers removed
++   */
++  outliersRemoved: number
++
++  /**
++   * the original statistics before outlier removal
++   */
++  original: Statistics
++}
++
++/**
++ * Per-task robust statistics result for table display.
++ */
++export interface TaskRobustResult {
++  /**
++   * the statistics computed on cleaned samples
++   */
++  cleaned: Statistics
++
++  /**
++   * the outlier detection method used
++   */
++  method: OutlierMethod
++
++  /**
++   * the original statistics
++   */
++  original: Statistics
++
++  /**
++   * the number of outliers removed
++   */
++  outliersRemoved: number
++
++  /**
++   * the task name
++   */
++  taskName: string
++}
++
++/**
++ * Converts a TaskRobustResult to a console.table friendly object
++ */
++export type RobustTableConverter = (
++  result: TaskRobustResult
++) => Record<string, number | string>
+diff --git a/src/utils.ts b/src/utils.ts
+index faa883e..54ea9d7 100644
+--- a/src/utils.ts
++++ b/src/utils.ts
+@@ -3,13 +3,18 @@
+ 
+ import type { Task } from './task'
+ import type {
++  CleanedStatisticsResult,
+   ConsoleTableConverter,
+   Fn,
+   JSRuntime,
+   NowFn,
++  OutlierOptions,
++  OutlierResult,
++  RobustTableConverter,
+   Samples,
+   SortedSamples,
+   Statistics,
++  TaskRobustResult,
+   TimestampProvider,
+   TimestampValue,
+ } from './types'
+@@ -793,3 +798,204 @@ function isValidTimestampProvider (value: unknown): value is TimestampProvider {
+     typeof (value as TimestampProvider).fromMs === 'function'
+   )
+ }
++
++function quartilesFromSorted (samples: SortedSamples): { q1: number; q3: number } {
++  const n = samples.length
++  const q1Pos = (n - 1) * 0.25
++  const q3Pos = (n - 1) * 0.75
++  const q1Floor = Math.floor(q1Pos)
++  const q3Floor = Math.floor(q3Pos)
++  const q1 = q1Floor + 1 < n
++    ? samples[q1Floor]! + (q1Pos - q1Floor) * (samples[q1Floor + 1]! - samples[q1Floor]!)
++    : samples[q1Floor]!
++  const q3 = q3Floor + 1 < n
++    ? samples[q3Floor]! + (q3Pos - q3Floor) * (samples[q3Floor + 1]! - samples[q3Floor]!)
++    : samples[q3Floor]!
++  return { q1, q3 }
++}
++
++export function detectOutliersIQR (
++  samples: SortedSamples,
++  multiplier = 1.5
++): OutlierResult {
++  const total = samples.length
++  if (total <= 2) {
++    return { count: 0, indices: [], method: 'iqr', total, values: [] }
++  }
++  const { q1, q3 } = quartilesFromSorted(samples)
++  const iqr = q3 - q1
++  const lowerBound = q1 - multiplier * iqr
++  const upperBound = q3 + multiplier * iqr
++  const indices: number[] = []
++  const values: number[] = []
++  for (let i = 0; i < total; i++) {
++    const v = samples[i]!
++    if (v < lowerBound || v > upperBound) {
++      indices.push(i)
++      values.push(v)
++    }
++  }
++  return { count: indices.length, indices, method: 'iqr', total, values }
++}
++
++export function detectOutliersModifiedZScore (
++  samples: SortedSamples,
++  threshold = 3.5
++): OutlierResult {
++  const total = samples.length
++  if (total <= 2) {
++    return { count: 0, indices: [], method: 'modified-zscore', total, values: [] }
++  }
++  const medianPos = (total - 1) * 0.5
++  const medianFloor = Math.floor(medianPos)
++  const median = medianFloor + 1 < total
++    ? samples[medianFloor]! + (medianPos - medianFloor) * (samples[medianFloor + 1]! - samples[medianFloor]!)
++    : samples[medianFloor]!
++  const absDeviations: number[] = []
++  for (let i = 0; i < total; i++) {
++    absDeviations.push(Math.abs(samples[i]! - median))
++  }
++  absDeviations.sort(sortFn)
++  const madPos = (total - 1) * 0.5
++  const madFloor = Math.floor(madPos)
++  const mad = madFloor + 1 < total
++    ? absDeviations[madFloor]! + (madPos - madFloor) * (absDeviations[madFloor + 1]! - absDeviations[madFloor]!)
++    : absDeviations[madFloor]!
++  let denominator = mad
++  if (mad === 0) {
++    let sumAbsDev = 0
++    for (let i = 0; i < total; i++) {
++      sumAbsDev += Math.abs(samples[i]! - median)
++    }
++    denominator = sumAbsDev / total
++    if (denominator === 0) {
++      return { count: 0, indices: [], method: 'modified-zscore', total, values: [] }
++    }
++  }
++  const indices: number[] = []
++  const values: number[] = []
++  const K = 0.6745
++  for (let i = 0; i < total; i++) {
++    const v = samples[i]!
++    const modifiedZ = K * (v - median) / denominator
++    if (Math.abs(modifiedZ) > threshold) {
++      indices.push(i)
++      values.push(v)
++    }
++  }
++  return { count: indices.length, indices, method: 'modified-zscore', total, values }
++}
++
++export function detectOutliers (
++  samples: SortedSamples,
++  options: OutlierOptions = {}
++): OutlierResult {
++  const { method = 'iqr' } = options
++  if (method === 'modified-zscore') {
++    return detectOutliersModifiedZScore(samples, options.zScoreThreshold)
++  }
++  return detectOutliersIQR(samples, options.iqrMultiplier)
++}
++
++export function filterSamplesByIndices (
++  samples: SortedSamples,
++  indices: number[]
++): SortedSamples {
++  if (indices.length === 0) {
++    return [...samples].sort(sortFn) as unknown as SortedSamples
++  }
++  const removeSet = new Set(indices)
++  const filtered: number[] = []
++  for (let i = 0; i < samples.length; i++) {
++    if (!removeSet.has(i)) {
++      filtered.push(samples[i]!)
++    }
++  }
++  filtered.sort(sortFn)
++  return filtered as unknown as SortedSamples
++}
++
++export function trimmedMean (
++  samples: SortedSamples,
++  proportion: number
++): number {
++  const n = samples.length
++  if (n === 0) return 0
++  if (n === 1) return samples[0]
++  const clampedProportion = Math.max(0, Math.min(0.5, proportion))
++  const trimCount = Math.floor(n * clampedProportion)
++  const start = trimCount
++  const end = n - trimCount
++  if (start >= end) {
++    const mid = Math.floor(n / 2)
++    if (n % 2 === 1) return samples[mid]!
++    return (samples[mid - 1]! + samples[mid]!) / 2
++  }
++  let sum = 0
++  for (let i = start; i < end; i++) {
++    sum += samples[i]!
++  }
++  return sum / (end - start)
++}
++
++export function winsorize (
++  samples: SortedSamples,
++  proportion: number
++): SortedSamples {
++  const n = samples.length
++  if (n <= 1) {
++    return [...samples] as unknown as SortedSamples
++  }
++  const clampedProportion = Math.max(0, Math.min(0.5, proportion))
++  const trimCount = Math.floor(n * clampedProportion)
++  if (trimCount === 0) {
++    return [...samples] as unknown as SortedSamples
++  }
++  const result = [...samples]
++  const lowerBound = samples[trimCount]!
++  const upperBound = samples[n - trimCount - 1]!
++  for (let i = 0; i < trimCount; i++) {
++    result[i] = lowerBound
++  }
++  for (let i = n - trimCount; i < n; i++) {
++    result[i] = upperBound
++  }
++  return result as unknown as SortedSamples
++}
++
++export function computeCleanedStatistics (
++  samples: SortedSamples,
++  options: OutlierOptions = {}
++): CleanedStatisticsResult {
++  const original = computeStatistics(samples, true)
++  const outlierResult = detectOutliers(samples, options)
++  let cleaned: Statistics
++  if (outlierResult.count === 0 || outlierResult.count >= samples.length) {
++    cleaned = computeStatistics(samples, true)
++  } else {
++    const filteredSamples = filterSamplesByIndices(samples, outlierResult.indices)
++    cleaned = computeStatistics(filteredSamples, true)
++  }
++  return {
++    cleaned,
++    outlierResult,
++    outliersRemoved: outlierResult.count,
++    original,
++  }
++}
++
++export const defaultConvertRobustResultForConsoleTable: RobustTableConverter = (
++  result: TaskRobustResult
++): Record<string, number | string> => {
++  /* eslint-disable perfectionist/sort-objects */
++  return {
++    'Task Name': result.taskName,
++    'Original Mean (ms)': formatNumber(result.original.mean),
++    'Cleaned Mean (ms)': formatNumber(result.cleaned.mean),
++    'Outliers Removed': result.outliersRemoved,
++    'Original SD': formatNumber(result.original.sd),
++    'Cleaned SD': formatNumber(result.cleaned.sd),
++    'Method': result.method,
++  }
++  /* eslint-enable perfectionist/sort-objects */
++}
